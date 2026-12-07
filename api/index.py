@@ -80,10 +80,11 @@ def get_status():
                 from mnemosyne.config import load_config
                 cfg = load_config(root_dir)
                 if (os.getenv("LLM_PROVIDER") or cfg.get("llm_provider") or "ollama").lower() == "ollama":
-                    base_url = os.getenv("LLM_ENDPOINT") or cfg.get("ollama_base_url", "http://localhost:11434/v1")
-                    check_url = base_url.replace("/v1", "") + "/api/tags"
+                    base_url = os.getenv("LLM_ENDPOINT") or cfg.get("ollama_base_url", "http://127.0.0.1:11434/v1")
+                    check_url = base_url.replace("://localhost:", "://127.0.0.1:").replace("/v1", "").rstrip("/") + "/api/tags"
                     req = urllib.request.Request(check_url, headers={"User-Agent": "Mnemosyne"})
-                    with urllib.request.urlopen(req, timeout=0.4) as res:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(req, timeout=1.5) as res:
                         llm_active = res.status == 200
             except Exception:
                 pass
