@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 from mnemosyne.automation.models import PatchDiff
+from mnemosyne.config import get_mnemosyne_dir
 
 ALLOWED_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx",
@@ -29,8 +30,8 @@ class WorkspaceManager:
 
     def __init__(self, job_id: str, base_dir: Optional[Path] = None):
         self.job_id = job_id
-        if base_dir:
-            self.root = base_dir / ".mnemosyne" / "workspaces" / job_id
+        if base_dir or os.getenv("VERCEL") == "1":
+            self.root = get_mnemosyne_dir(base_dir) / "workspaces" / job_id
         else:
             self.root = Path(tempfile.gettempdir()) / "mnemosyne_workspaces" / job_id
         self.root.mkdir(parents=True, exist_ok=True)

@@ -235,21 +235,21 @@ document.addEventListener("DOMContentLoaded", () => {
       setBadge(badgeFallback, data.offline_mode);
 
       // Status labels
-      const statusLabel = data.cognee_active ? "Cognee Active" : "Fallback Active";
+      const statusLabel = data.cognee_active ? "Cognee Active" : "Local Memory Active";
       if (systemStatusText) systemStatusText.textContent = statusLabel;
       if (mobileStatusText) mobileStatusText.textContent = statusLabel;
 
       const heroPulseDot = document.getElementById("hero-pulse-dot");
       const heroStatusText = document.getElementById("hero-status-text");
       if (heroStatusText) {
-        heroStatusText.textContent = data.cognee_active ? "Code Knowledge Graph Active" : "Codebase Memory Graph (Local Fallback)";
+        heroStatusText.textContent = data.cognee_active ? "Code Knowledge Graph Active" : "Codebase Memory Graph (Local Active)";
       }
       if (heroPulseDot) {
-        heroPulseDot.className = `status-pulse-dot ${data.cognee_active ? "" : "offline"}`;
+        heroPulseDot.className = "status-pulse-dot";
       }
 
-      if (systemPulseDot) systemPulseDot.className = `status-pulse-dot ${data.cognee_active ? "" : "offline"}`;
-      if (mobilePulseDot) mobilePulseDot.className = `status-pulse-dot ${data.cognee_active ? "" : "offline"}`;
+      if (systemPulseDot) systemPulseDot.className = "status-pulse-dot";
+      if (mobilePulseDot) mobilePulseDot.className = "status-pulse-dot";
     } catch (e) {
       if (systemStatusText) systemStatusText.textContent = "Local Memory Active";
       if (mobileStatusText) mobileStatusText.textContent = "Local Memory Active";
@@ -698,6 +698,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================
   let selectedFiles = [];
   let currentActiveJobId = null;
+  let currentActiveJobData = null;
   let jobPollingInterval = null;
 
   const dropzone = document.getElementById("upload-dropzone");
@@ -826,7 +827,18 @@ document.addEventListener("DOMContentLoaded", () => {
         }
 
         currentActiveJobId = jobData.job_id;
-        startJobPolling(currentActiveJobId);
+        currentActiveJobData = jobData.job || null;
+        const terminalStatuses = ["completed", "failed", "review_required", "blocked"];
+        if (currentActiveJobData && terminalStatuses.includes(currentActiveJobData.status)) {
+          updateJobProgress(currentActiveJobData);
+          runAutomationBtn.disabled = false;
+          runAutomationBtn.innerHTML = "<span>⚡ Run Autonomous Pipeline</span>";
+          renderJobResults(currentActiveJobData);
+          refreshJobsHistory();
+          refreshDashboard();
+        } else {
+          startJobPolling(currentActiveJobId);
+        }
       } catch (err) {
         alert(`Failed to launch automation: ${err.message}`);
         runAutomationBtn.disabled = false;
@@ -837,10 +849,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function startJobPolling(jobId) {
     if (jobPollingInterval) clearInterval(jobPollingInterval);
+    let pollErrors = 0;
 
     jobPollingInterval = setInterval(async () => {
       try {
         const job = await apiCall(`/api/jobs/${jobId}`, "GET");
+        pollErrors = 0;
+        currentActiveJobData = job;
         updateJobProgress(job);
 
         const terminalStatuses = ["completed", "failed", "review_required", "blocked"];
@@ -851,9 +866,18 @@ document.addEventListener("DOMContentLoaded", () => {
           runAutomationBtn.innerHTML = "<span>⚡ Run Autonomous Pipeline</span>";
           renderJobResults(job);
           refreshJobsHistory();
+          refreshDashboard();
         }
       } catch (e) {
+        pollErrors += 1;
         console.error("Error polling job:", e);
+        if (pollErrors >= 5) {
+          clearInterval(jobPollingInterval);
+          jobPollingInterval = null;
+          runAutomationBtn.disabled = false;
+          runAutomationBtn.innerHTML = "<span>⚡ Run Autonomous Pipeline</span>";
+          alert(`Lost connection while polling job status: ${e.message}`);
+        }
       }
     }, 800);
   }
@@ -935,7 +959,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // GitHub & Verification Telemetry
     if (githubTelemetry) {
       const v = job.verification || {};
-      const gh = job.github_result || {};
+      const gh = job.github || job.github_result || {};
 
       let ghContent = `<div style="margin-bottom: 8px;"><strong>Verification Outcome:</strong> <span style="color: ${v.passed ? '#34d399' : '#f87171'}">${(v.status || "UNKNOWN").toUpperCase()}</span></div>`;
       ghContent += `<div style="margin-bottom: 8px;">${v.message || "No verification messages"}</div>`;
@@ -969,15 +993,25 @@ document.addEventListener("DOMContentLoaded", () => {
     applyPatchBtn.addEventListener("click", async () => {
       if (!currentActiveJobId) return;
       try {
-        const job = await apiCall(`/api/jobs/${currentActiveJobId}`, "GET");
+        let job = null;
+        try {
+          job = await apiCall(`/api/jobs/${currentActiveJobId}`, "GET");
+        } catch (_) {
+          job = currentActiveJobData;
+        }
         if (!job || !job.patches || job.patches.length === 0) {
           alert("No patches available to apply.");
           return;
         }
+        let lastMsg = "";
         for (const p of job.patches) {
-          await apiCall(`/api/jobs/${currentActiveJobId}/apply`, "POST", { file_path: p.file_path });
+          const res = await apiCall(`/api/jobs/${currentActiveJobId}/apply`, "POST", {
+            file_path: p.file_path,
+            patched_content: p.patched_content || null
+          });
+          if (res && res.message) lastMsg = res.message;
         }
-        alert(`Successfully applied ${job.patches.length} patch(es) to repository files!`);
+        alert(lastMsg || `Successfully applied ${job.patches.length} patch(es) to repository files!`);
       } catch (err) {
         alert(`Failed to apply patch: ${err.message}`);
       }
@@ -1005,11 +1039,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const statusColor = j.status === "completed" ? "#34d399" : (j.status === "failed" ? "#f87171" : "#fbbf24");
 
+        const filesDisplay = (j.source_files && j.source_files.length)
+          ? j.source_files.join(", ")
+          : (j.findings && j.findings[0] ? j.findings[0].file_path : (j.findings_count ? "Uploaded" : "Repo"));
+
         return `
           <tr>
             <td style="font-family: monospace; font-size: 11.5px; color: #e4e4e7;">${j.job_id}</td>
             <td style="color: ${statusColor}; font-weight: 600;">${(j.status || "").toUpperCase()}</td>
-            <td style="font-size: 11.5px;">${(j.findings && j.findings[0] ? j.findings[0].file_path : (j.findings_count ? "Uploaded" : "Repo"))}</td>
+            <td style="font-size: 11.5px;">${filesDisplay}</td>
             <td style="color: #fbbf24;">${j.total_findings || 0}</td>
             <td style="color: #34d399;">${j.patches_count || 0}</td>
             <td>${prCell}</td>

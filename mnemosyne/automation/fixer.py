@@ -219,25 +219,30 @@ class AutoFixEngine:
             return False
         from mnemosyne.config import load_config
         config = load_config(self.repo_root)
-        provider = config.get("llm_provider", "ollama")
+        openai_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY") or config.get("llm_api_key")
+        if openai_key and openai_key != "ollama":
+            return True
+        provider = (os.getenv("LLM_PROVIDER") or config.get("llm_provider") or "ollama").lower()
         if provider == "ollama":
             import urllib.request
             try:
-                base_url = config.get("ollama_base_url", "http://localhost:11434/v1")
+                base_url = os.getenv("LLM_ENDPOINT") or config.get("ollama_base_url", "http://localhost:11434/v1")
                 check_url = base_url.replace("/v1", "") + "/api/tags"
                 req = urllib.request.Request(check_url, headers={"User-Agent": "Mnemosyne"})
                 with urllib.request.urlopen(req, timeout=1) as res:
                     return res.status == 200
             except Exception:
                 return False
-        return bool(os.getenv("OPENAI_API_KEY") or config.get("llm_api_key"))
+        return bool(openai_key and openai_key != "ollama")
 
     def _generate_ai_patch(self, content: str, findings: List[ScanFinding], file_path: str) -> Optional[str]:
         """Request LLM candidate patch for unresolved findings."""
         from mnemosyne.config import load_config
         config = load_config(self.repo_root)
-        model = config.get("llm_model", "llama3.1:8b")
-        base_url = config.get("ollama_base_url", "http://localhost:11434/v1")
+        openai_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY") or config.get("llm_api_key")
+        use_cloud_openai = bool(openai_key and openai_key != "ollama" and os.getenv("LLM_PROVIDER", "").lower() != "ollama")
+        model = os.getenv("MNEMOSYNE_LLM_MODEL") or ("gpt-4o-mini" if use_cloud_openai else config.get("llm_model", "llama3.1:8b"))
+        base_url = "https://api.openai.com/v1" if use_cloud_openai else (os.getenv("LLM_ENDPOINT") or config.get("ollama_base_url", "http://localhost:11434/v1"))
 
         issues_summary = "\n".join([
             f"- Line {f.line_number}: [{f.rule_id}] {f.description} (Suggested fix: {f.suggested_fix})"
@@ -263,7 +268,7 @@ Instructions:
 """
 
         try:
-            url = f"{base_url}/chat/completions"
+            url = f"{base_url.rstrip('/')}/chat/completions"
             payload = {
                 "model": model,
                 "messages": [
@@ -273,10 +278,13 @@ Instructions:
                 "temperature": 0.1,
                 "max_tokens": 3000,
             }
+            headers = {"Content-Type": "application/json"}
+            if openai_key and openai_key != "ollama":
+                headers["Authorization"] = f"Bearer {openai_key}"
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=headers,
             )
             with urllib.request.urlopen(req, timeout=15) as res:
                 res_data = json.loads(res.read().decode("utf-8"))

@@ -401,14 +401,19 @@ class MultiLayerScanner:
     # Layer 5: AI-Assisted Analysis
     # -------------------------------------------------------------------------
     def _is_ai_available(self) -> bool:
+        if os.getenv("MNEMOSYNE_OFFLINE") == "1":
+            return False
         from mnemosyne.config import load_config
         config = load_config(self.repo_root)
-        provider = config.get("llm_provider", "ollama")
+        openai_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY") or config.get("llm_api_key")
+        if openai_key and openai_key != "ollama":
+            return True
+        provider = (os.getenv("LLM_PROVIDER") or config.get("llm_provider") or "ollama").lower()
         if provider == "ollama":
             # Quick check if Ollama server responds
             import urllib.request
             try:
-                base_url = config.get("ollama_base_url", "http://localhost:11434/v1")
+                base_url = os.getenv("LLM_ENDPOINT") or config.get("ollama_base_url", "http://localhost:11434/v1")
                 # Strip /v1 if present for raw check
                 check_url = base_url.replace("/v1", "") + "/api/tags"
                 req = urllib.request.Request(check_url, headers={"User-Agent": "Mnemosyne"})
@@ -416,7 +421,7 @@ class MultiLayerScanner:
                     return res.status == 200
             except Exception:
                 return False
-        return bool(os.getenv("OPENAI_API_KEY") or config.get("llm_api_key"))
+        return bool(openai_key and openai_key != "ollama")
 
     def _run_ai_analysis(self, content: str, file_path: str, existing_findings: List[ScanFinding]) -> List[ScanFinding]:
         """Perform AI code inspection using Ollama or configured LLM."""
@@ -425,8 +430,10 @@ class MultiLayerScanner:
             from mnemosyne.config import load_config
             import urllib.request
             config = load_config(self.repo_root)
-            model = config.get("llm_model", "llama3.1:8b")
-            base_url = config.get("ollama_base_url", "http://localhost:11434/v1")
+            openai_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY") or config.get("llm_api_key")
+            use_cloud_openai = bool(openai_key and openai_key != "ollama" and os.getenv("LLM_PROVIDER", "").lower() != "ollama")
+            model = os.getenv("MNEMOSYNE_LLM_MODEL") or ("gpt-4o-mini" if use_cloud_openai else config.get("llm_model", "llama3.1:8b"))
+            base_url = "https://api.openai.com/v1" if use_cloud_openai else (os.getenv("LLM_ENDPOINT") or config.get("ollama_base_url", "http://localhost:11434/v1"))
 
             prompt = f"""You are a precise automated code reviewer. Analyze the following code from '{file_path}'.
 Identify subtle logic bugs, unhandled null/None cases, or regression issues.
@@ -439,7 +446,7 @@ Code:
 {content[:2500]}
 ```"""
 
-            url = f"{base_url}/chat/completions"
+            url = f"{base_url.rstrip('/')}/chat/completions"
             payload = {
                 "model": model,
                 "messages": [
@@ -449,10 +456,13 @@ Code:
                 "temperature": 0.1,
                 "max_tokens": 500,
             }
+            headers = {"Content-Type": "application/json"}
+            if openai_key and openai_key != "ollama":
+                headers["Authorization"] = f"Bearer {openai_key}"
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=headers,
             )
             with urllib.request.urlopen(req, timeout=8) as response:
                 res_data = json.loads(response.read().decode("utf-8"))

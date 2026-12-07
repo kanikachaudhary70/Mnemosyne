@@ -19,6 +19,7 @@ class AutomationReporter:
             "progress_percent": job.progress_percent,
             "created_at": job.created_at,
             "updated_at": job.updated_at,
+            "source_files": job.source_files,
             "total_findings": len(job.findings),
             "findings": [f.model_dump() for f in job.findings],
             "patches_count": len(job.patches),
@@ -27,6 +28,7 @@ class AutomationReporter:
                     "file_path": p.file_path,
                     "diff": p.diff_unified,
                     "fix_type": p.fix_type,
+                    "patched_content": p.patched_content,
                 }
                 for p in job.patches
             ],

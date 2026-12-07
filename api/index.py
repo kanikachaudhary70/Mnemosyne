@@ -2,7 +2,11 @@ import os
 import sys
 from pathlib import Path
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks
+
+# Prevent GitPython from failing import when git binary is unavailable (e.g. Vercel)
+os.environ.setdefault("GIT_PYTHON_REFRESH", "quiet")
+
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -63,18 +67,36 @@ def get_status():
         bugs = [m for m in memories if m.memory_type == MemoryType.BUG_FIX]
         commits = [m for m in memories if m.memory_type == MemoryType.COMMIT]
         rules = client.get_rules()
-        
-        # Check if Ollama or OpenAI is configured
-        llm_active = bool(os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY"))
-        offline_mode = os.getenv("MNEMOSYNE_OFFLINE") == "1"
-        
+
+        cognee_active = client._init_cognee_if_needed()
+        explicit_offline = os.getenv("MNEMOSYNE_OFFLINE") == "1"
+
+        # Check if cloud LLM key or local Ollama server is actually active
+        raw_llm_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY")
+        llm_active = bool(raw_llm_key and raw_llm_key != "ollama")
+        if not llm_active and not explicit_offline and os.getenv("VERCEL") != "1":
+            try:
+                import urllib.request
+                from mnemosyne.config import load_config
+                cfg = load_config(root_dir)
+                if (os.getenv("LLM_PROVIDER") or cfg.get("llm_provider") or "ollama").lower() == "ollama":
+                    base_url = os.getenv("LLM_ENDPOINT") or cfg.get("ollama_base_url", "http://localhost:11434/v1")
+                    check_url = base_url.replace("/v1", "") + "/api/tags"
+                    req = urllib.request.Request(check_url, headers={"User-Agent": "Mnemosyne"})
+                    with urllib.request.urlopen(req, timeout=0.4) as res:
+                        llm_active = res.status == 200
+            except Exception:
+                pass
+
+        offline_mode = explicit_offline or (not cognee_active and not llm_active)
+
         return {
             "total_memories": len(memories),
             "bug_fixes": len(bugs),
             "rule_nodes": len(rules),
             "commit_memories": len(commits),
-            "cognee_active": client._init_cognee_if_needed(),
-            "llm_active": llm_active and not offline_mode,
+            "cognee_active": cognee_active,
+            "llm_active": llm_active and not explicit_offline,
             "offline_mode": offline_mode
         }
     except Exception as e:
@@ -137,6 +159,7 @@ class AutomateRequest(BaseModel):
 
 class ApplyFixRequest(BaseModel):
     file_path: str
+    patched_content: Optional[str] = None
 
 @app.post("/api/scan-security")
 def scan_security(data: SecurityInput):
@@ -173,8 +196,8 @@ def scan_security(data: SecurityInput):
 @app.post("/api/upload")
 async def upload_files(
     files: List[UploadFile] = File(...),
-    auto_fix: bool = True,
-    create_pr: bool = False,
+    auto_fix: bool = Form(True),
+    create_pr: bool = Form(False),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
@@ -188,7 +211,7 @@ async def upload_files(
         filenames: List[str] = []
 
         for upload in files:
-            filename = Path(upload.filename).name  # Prevent directory traversal
+            filename = Path(upload.filename or "uploaded_file.py").name  # Prevent directory traversal
             content = await upload.read()
             if len(content) > 10 * 1024 * 1024:
                 raise HTTPException(status_code=400, detail=f"File {filename} exceeds 10MB limit")
@@ -196,7 +219,19 @@ async def upload_files(
             filenames.append(filename)
 
         job = engine.create_job(source_files=filenames, auto_fix=auto_fix, create_pr=create_pr)
-        # Run job in background worker
+
+        if os.getenv("VERCEL") == "1":
+            # Vercel freezes background threads immediately after response; execute inline
+            job = engine.run_job_sync(job.job_id, file_payloads=payloads)
+            return {
+                "status": job.status.value,
+                "job_id": job.job_id,
+                "files": filenames,
+                "message": "Files scanned and processed",
+                "job": AutomationReporter.format_job_summary(job),
+            }
+
+        # Run job in background worker locally
         engine.run_job_async(job.job_id, file_payloads=payloads)
 
         return {
@@ -205,6 +240,8 @@ async def upload_files(
             "files": filenames,
             "message": "Files received into isolated workspace; scanning started",
         }
+    except HTTPException:
+        raise
     except WorkspaceSecurityError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -222,7 +259,7 @@ def trigger_automation(data: AutomateRequest):
             source_files = GitInspector.get_staged_files(root_dir)
 
         if not source_files:
-            raise HTTPException(status_code=400, detail="No source files provided or staged")
+            raise HTTPException(status_code=400, detail="No source files provided or staged. Please upload a file to scan.")
 
         # Validate that files reside safely within repository
         for sf in source_files:
@@ -236,6 +273,17 @@ def trigger_automation(data: AutomateRequest):
             create_pr=data.create_pr,
             target_branch=data.target_branch,
         )
+
+        if os.getenv("VERCEL") == "1":
+            job = engine.run_job_sync(job.job_id)
+            return {
+                "status": job.status.value,
+                "job_id": job.job_id,
+                "source_files": source_files,
+                "message": "Automation job completed",
+                "job": AutomationReporter.format_job_summary(job),
+            }
+
         engine.run_job_async(job.job_id)
 
         return {
@@ -279,22 +327,41 @@ def apply_verified_patch(job_id: str, data: ApplyFixRequest):
     try:
         engine = AutomationEngine(root_dir)
         job = engine.get_job(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        patched_text = data.patched_content
+        if job:
+            matching_patch = next((p for p in job.patches if p.file_path == data.file_path), None)
+            if matching_patch:
+                patched_text = matching_patch.patched_content
 
-        matching_patch = next((p for p in job.patches if p.file_path == data.file_path), None)
-        if not matching_patch:
+        if patched_text is None:
+            if not job:
+                raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
             raise HTTPException(status_code=404, detail=f"No patch found for {data.file_path} in job {job_id}")
 
         clean = Path(data.file_path).as_posix().lstrip("/\\")
         if ".." in Path(clean).parts:
             raise HTTPException(status_code=400, detail="Path traversal detected")
+
+        if os.getenv("VERCEL") == "1":
+            from mnemosyne.config import get_mnemosyne_dir
+            sandbox_root = (get_mnemosyne_dir(root_dir) / "applied_patches").resolve()
+            dest = (sandbox_root / clean).resolve()
+            if not str(dest).startswith(str(sandbox_root)):
+                raise HTTPException(status_code=400, detail="Target path escapes sandbox root")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(patched_text, encoding="utf-8")
+            return {
+                "status": "success",
+                "message": f"Verified patch staged for {data.file_path} (Vercel serverless sandbox)",
+                "patched_content": patched_text,
+            }
+
         dest = (root_dir / clean).resolve()
         if not str(dest).startswith(str(root_dir.resolve())):
             raise HTTPException(status_code=400, detail="Target path escapes project root")
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(matching_patch.patched_content, encoding="utf-8")
+        dest.write_text(patched_text, encoding="utf-8")
 
         return {"status": "success", "message": f"Verified patch applied to {data.file_path}"}
     except HTTPException:
@@ -363,32 +430,35 @@ def get_graph_data():
                     links.append({"source": "tenant_root", "target": node_id, "relation": "CONTAINS"})
 
         for rule in rules:
-            rule_id = rule.id or f"rule_{hash(rule.rule_title)}"
+            meta = rule.metadata or {}
+            rule_title = meta.get("rule_title") or getattr(rule, "title", "Consolidated Rule")
+            rule_id = rule.id or f"rule_{hash(rule_title)}"
             if rule_id not in seen_nodes:
+                conf = meta.get("confidence", 0.9)
                 nodes.append({
                     "id": rule_id,
-                    "label": rule.rule_title,
+                    "label": rule_title,
                     "type": "rule",
                     "details": {
-                        "Rule": rule.description,
-                        "Domain": rule.domain,
-                        "Confidence": f"{rule.confidence * 100:.1f}%"
+                        "Rule": meta.get("description") or getattr(rule, "content", ""),
+                        "Domain": meta.get("domain", "general"),
+                        "Confidence": f"{float(conf) * 100:.1f}%"
                     }
                 })
                 seen_nodes.add(rule_id)
-                
+
                 # Link rules to their source bug memories (provenance)
-                for bug_id in rule.origin_memory_ids:
+                for bug_id in meta.get("origin_memory_ids", []):
                     if bug_id in seen_nodes:
                         links.append({"source": bug_id, "target": rule_id, "relation": "GENERALIZES_TO"})
-                        
+
                 # Link rules to files where it applies
-                for f_path in rule.provenance_files:
+                for f_path in meta.get("provenance_files", []):
                     f_id = f"file_{f_path}"
                     if f_id in seen_nodes:
                         links.append({"source": rule_id, "target": f_id, "relation": "APPLIES_TO"})
-                        
-                if not rule.origin_memory_ids and not rule.provenance_files:
+
+                if not meta.get("origin_memory_ids") and not meta.get("provenance_files"):
                     links.append({"source": "tenant_root", "target": rule_id, "relation": "CONTAINS"})
 
         return {"nodes": nodes, "links": links}

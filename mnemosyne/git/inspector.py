@@ -1,6 +1,9 @@
 import os
 from pathlib import Path
 from typing import List, Optional, Dict, Any
+
+# Prevent GitPython from raising ImportError at import time when git CLI is absent (e.g. Vercel serverless)
+os.environ.setdefault("GIT_PYTHON_REFRESH", "quiet")
 import git
 from mnemosyne.memory.schemas import CommitMemory
 
@@ -12,7 +15,7 @@ class GitInspector:
         try:
             target = repo_path or Path.cwd()
             return git.Repo(target, search_parent_directories=True)
-        except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+        except Exception:
             return None
 
     @classmethod

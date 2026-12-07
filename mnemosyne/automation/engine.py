@@ -74,6 +74,8 @@ class AutomationEngine:
             logger.debug(f"Failed to save jobs: {e}")
 
     def get_job(self, job_id: str) -> Optional[AutomationJob]:
+        if job_id not in self._jobs:
+            self._load_jobs()
         if job_id in self._jobs:
             return self._jobs[job_id]
         # Match by prefix (e.g. from truncated CLI tables)
@@ -84,6 +86,7 @@ class AutomationEngine:
         return None
 
     def list_jobs(self) -> List[AutomationJob]:
+        self._load_jobs()
         return sorted(list(self._jobs.values()), key=lambda j: j.created_at, reverse=True)
 
     def create_job(
@@ -192,9 +195,10 @@ class AutomationEngine:
 
             all_passed = True
             verification_summary = None
+            run_tests = os.getenv("VERCEL") != "1"
             for patch in patches:
                 orig_file_findings = [f for f in all_findings if f.file_path == patch.file_path]
-                res = validator.verify_patch(patch.file_path, orig_file_findings, run_tests=True)
+                res = validator.verify_patch(patch.file_path, orig_file_findings, run_tests=run_tests)
                 verification_summary = res
                 if not res.passed:
                     all_passed = False
