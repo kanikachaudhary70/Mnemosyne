@@ -259,6 +259,15 @@ def trigger_automation(data: AutomateRequest):
             source_files = GitInspector.get_staged_files(root_dir)
 
         if not source_files:
+            # Fallback to bundled sample/core repository files so autonomous run works out-of-the-box
+            fallback_candidates = [
+                "demo/sample_project/services/payment_service.py",
+                "demo/sample_project/services/user_service.py",
+                "mnemosyne/config.py",
+            ]
+            source_files = [p for p in fallback_candidates if (root_dir / p).exists()][:2]
+
+        if not source_files:
             raise HTTPException(status_code=400, detail="No source files provided or staged. Please upload a file to scan.")
 
         # Validate that files reside safely within repository
